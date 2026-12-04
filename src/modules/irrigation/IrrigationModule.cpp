@@ -150,11 +150,10 @@ bool IrrigationModule::begin(const IrrigationConfig &config) {
   pending_gateway_rx_.clear();
 
   if (config_.node_profile == IrrigationNodeProfile::VALVE_ACTUATOR) {
-    if (config_.valve_control_pin >= 0) {
-      set_valve_output(false);
+    valve_output_ready_ = init_valve_output();
+    set_valve_output(false);
+    if (valve_output_ready_ && config_.valve_reverse_pin < 0) {
       pinMode(config_.valve_control_pin, OUTPUT);
-    } else {
-      LOG_ERROR("Irrigation valve disabled: valve_control_pin is not configured");
     }
   }
 
@@ -398,8 +397,8 @@ bool IrrigationModule::handle_command(const IrrigationCommand &command, uint64_t
         command.position_interval_sec >= k_min_position_interval_sec &&
         command.position_interval_sec <= k_max_position_interval_sec) ||
        (command.action == IrrigationCommandAction::SET_VALVE &&
-        config_.node_profile == IrrigationNodeProfile::VALVE_ACTUATOR &&
-        (!command.valve_open || (config_.valve_control_pin >= 0 && command.duration_sec > 0 &&
+        config_.node_profile == IrrigationNodeProfile::VALVE_ACTUATOR && valve_output_ready_ &&
+        (!command.valve_open || (command.duration_sec > 0 &&
                                 command.duration_sec <= config_.valve_max_open_sec))));
   if (checkpoint_required) {
     command_store_ready_ = command_store_.save(command.issued_at_utc_ms, command.command_id);
@@ -422,13 +421,11 @@ bool IrrigationModule::handle_command(const IrrigationCommand &command, uint64_t
   } else if (command.action == IrrigationCommandAction::SET_VALVE &&
              config_.node_profile == IrrigationNodeProfile::VALVE_ACTUATOR) {
     if (!command.valve_open) {
-      set_valve_output(false);
+      accepted = set_valve_output(false) || config_.valve_reverse_pin < 0;
       valve_open_duration_sec_ = 0;
-      accepted = true;
     } else {
       const bool valid_duration = command.duration_sec > 0 && command.duration_sec <= config_.valve_max_open_sec;
-      if (config_.valve_control_pin >= 0 && checkpoint_saved && valid_duration) {
-        set_valve_output(true);
+      if (checkpoint_saved && valid_duration && set_valve_output(true)) {
         valve_opened_ms_ = now_ms;
         valve_open_duration_sec_ = command.duration_sec;
         accepted = true;
@@ -512,12 +509,80 @@ bool IrrigationModule::enqueue_profile_status(IrrigationPublishReason publish_re
   return enqueue_event_from_last_good_fix(publish_reason, now_ms);
 }
 
-void IrrigationModule::set_valve_output(bool open) {
-  if (config_.valve_control_pin >= 0) {
-    const bool output_high = open == config_.valve_active_high;
-    digitalWrite(config_.valve_control_pin, output_high ? HIGH : LOW);
+bool IrrigationModule::init_valve_output() {
+  if (config_.valve_control_pin < 0) {
+    LOG_ERROR("Irrigation valve disabled: valve_control_pin is not configured");
+    return false;
   }
-  valve_open_ = open && config_.valve_control_pin >= 0;
+  if (config_.valve_reverse_pin < 0) {
+    return true;
+  }
+
+  const int32_t pins[] = {config_.valve_control_pin, config_.valve_reverse_pin,
+                          config_.valve_pwm_pin, config_.valve_boost_en_pin};
+  for (size_t index = 0; index < sizeof(pins) / sizeof(pins[0]); ++index) {
+    if (pins[index] < 0) {
+      continue;
+    }
+    for (size_t previous = 0; previous < index; ++previous) {
+      if (pins[index] == pins[previous]) {
+        LOG_ERROR("Irrigation valve disabled: duplicate latching valve pin");
+        return false;
+      }
+    }
+  }
+
+  constexpr uint32_t max_bench_pulse_ms = 250;
+  constexpr uint32_t max_boost_startup_ms = 500;
+  if (!config_.valve_active_high || config_.valve_pulse_ms == 0 ||
+      config_.valve_pulse_ms > max_bench_pulse_ms ||
+      config_.valve_boost_startup_ms > max_boost_startup_ms ||
+      (config_.valve_boost_en_pin < 0 && config_.valve_boost_startup_ms != 0)) {
+    LOG_ERROR("Irrigation valve disabled: invalid latching valve timing or polarity");
+    return false;
+  }
+
+  for (const auto pin : pins) {
+    if (pin >= 0) {
+      digitalWrite(pin, LOW);
+      pinMode(pin, OUTPUT);
+    }
+  }
+  return true;
+}
+
+bool IrrigationModule::set_valve_output(bool open) {
+  if (!valve_output_ready_) {
+    return false;
+  }
+
+  if (config_.valve_reverse_pin < 0) {
+    digitalWrite(config_.valve_control_pin, open == config_.valve_active_high ? HIGH : LOW);
+  } else {
+    const int32_t direction_pin = open ? config_.valve_control_pin : config_.valve_reverse_pin;
+    if (config_.valve_boost_en_pin >= 0) {
+      digitalWrite(config_.valve_boost_en_pin, HIGH);
+      if (config_.valve_boost_startup_ms != 0) {
+        delay(config_.valve_boost_startup_ms);
+      }
+    }
+
+    digitalWrite(direction_pin, HIGH);
+    if (config_.valve_pwm_pin >= 0) {
+      digitalWrite(config_.valve_pwm_pin, HIGH);
+    }
+    delay(config_.valve_pulse_ms);
+
+    if (config_.valve_pwm_pin >= 0) {
+      digitalWrite(config_.valve_pwm_pin, LOW);
+    }
+    digitalWrite(direction_pin, LOW);
+    if (config_.valve_boost_en_pin >= 0) {
+      digitalWrite(config_.valve_boost_en_pin, LOW);
+    }
+  }
+  valve_open_ = open;
+  return true;
 }
 
 void IrrigationModule::process_gateway_commands(size_t max_messages) {

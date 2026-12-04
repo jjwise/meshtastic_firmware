@@ -44,6 +44,7 @@ inline bool enforce_checkpoint=false;
 void digitalWrite(int pin,int level);
 inline void pinMode(int,int) {}
 inline uint32_t millis(){return 42;}
+void delay(unsigned long ms);
 inline uint32_t micros(){return 42000;}
 """
 NVS = r"""
@@ -91,6 +92,7 @@ TEST = r"""
 #include <iostream>
 #include <limits>
 #include <set>
+#include <utility>
 
 extern "C" int __wrap_snprintf(char *buffer, size_t size, const char *format, ...) {
  // Reproduce the unsupported long-long formatting observed on the ESP32 build.
@@ -104,10 +106,19 @@ extern "C" int __wrap_snprintf(char *buffer, size_t size, const char *format, ..
  va_list args;va_start(args,format);int count=vsnprintf(buffer,size,format,args);va_end(args);return count;
 }
 
+// Record GPIO writes and pauses in the order the firmware requests them.
+constexpr int pause_ms = -1;
+using ValveTrace = std::vector<std::pair<int, int>>;
+ValveTrace valve_trace;
 void digitalWrite(int pin,int level){
- assert(pin==4);
- if(enforce_checkpoint && level==active_level){assert(!flash::durable.empty());++opens;}
+ assert(pin>=4 && pin<=7);
+ if(pin==4 && enforce_checkpoint && level==active_level){assert(!flash::durable.empty());++opens;}
  gpio.push_back(level);
+ valve_trace.emplace_back(pin, level);
+}
+void delay(unsigned long ms) {
+ assert(ms > 0);
+ valve_trace.emplace_back(pause_ms, static_cast<int>(ms));
 }
 IrrigationGatewayStore::IrrigationGatewayStore():max_records_(500){}
 bool IrrigationGatewayStore::begin(const String&,size_t){return true;}
@@ -260,12 +271,85 @@ void test_storage_failures(){
  assert(!store.save(epoch,String(129,'c')));
  std::cout<<"PASS persistence faults: corrupt state, NVS open/read/write/commit/readback failures, power cut after commit before GPIO, unrepresentable ACK fails closed\n";
 }
+void test_latching_valve() {
+ flash::reset();
+ auto pulse = config();
+ pulse.valve_reverse_pin = 6;
+ pulse.valve_boost_en_pin = 5;
+ pulse.valve_pwm_pin = 7;
+ pulse.valve_pulse_ms = 40;  // Synthetic fixture, not a coil specification.
+ pulse.valve_boost_startup_ms = 12;
+ const ValveTrace close{{5,HIGH},{pause_ms,12},{6,HIGH},{7,HIGH},{pause_ms,40},{7,LOW},{6,LOW},{5,LOW}};
+ const ValveTrace open{{5,HIGH},{pause_ms,12},{4,HIGH},{7,HIGH},{pause_ms,40},{7,LOW},{4,LOW},{5,LOW}};
+
+ IrrigationModule valve;
+ valve_trace.clear();
+ boot(valve, pulse);
+ ValveTrace start_trace{{4,LOW},{6,LOW},{7,LOW},{5,LOW}};
+ start_trace.insert(start_trace.end(),close.begin(),close.end());
+ assert(valve_trace == start_trace);
+
+ valve_trace.clear();
+ assert(valve.on_packet_rx(command(),10));
+ assert(valve_trace == open);
+ drain(valve);
+ valve_trace.clear();
+ assert(valve.on_packet_rx(command(),100));
+ valve.tick(10009);
+ assert(valve_trace.empty());
+ valve.tick(10010);
+ assert(valve_trace == close);
+ drain(valve);
+
+ IrrigationModule rebooted;
+ valve_trace.clear();
+ boot(rebooted, pulse);
+ assert(valve_trace == start_trace);
+ valve_trace.clear();
+ assert(!rebooted.on_packet_rx(command(),20));
+ assert(valve_trace.empty());
+ drain(rebooted);
+
+ rebooted.on_sensor_sample(sample(epoch+1),21);
+ flash::drop_commit = true;
+ assert(!rebooted.on_packet_rx(command("new-open",epoch+1),22));
+ assert(valve_trace.empty());
+ flash::drop_commit = false;
+ assert(rebooted.on_packet_rx(command("signed-close",epoch+2,false,0),23));
+ assert(valve_trace == close);
+
+ flash::reset();
+ valve_trace.clear();
+ auto invalid = pulse;
+ invalid.valve_boost_en_pin = pulse.valve_control_pin;
+ IrrigationModule bad_pin;
+ assert(bad_pin.begin(invalid));
+ bad_pin.on_sensor_sample(sample(),1);
+ assert(!bad_pin.on_packet_rx(command(),10));
+ assert(!bad_pin.on_packet_rx(command("close",epoch,false,0),11));
+ assert(valve_trace.empty() && flash::durable.empty());
+
+ flash::reset();
+ pulse.valve_boost_en_pin = -1;
+ pulse.valve_boost_startup_ms = 0;
+ pulse.valve_pwm_pin = -1;
+ IrrigationModule two_input_bridge;
+ boot(two_input_bridge,pulse);
+ valve_trace.clear();
+ assert(two_input_bridge.on_packet_rx(command(),10));
+ assert((valve_trace == ValveTrace{{4,HIGH},{pause_ms,40},{4,LOW}}));
+ valve_trace.clear();
+ assert(two_input_bridge.on_packet_rx(command("early-close",epoch+1,false,0),21));
+ assert((valve_trace == ValveTrace{{6,HIGH},{pause_ms,40},{6,LOW}}));
+}
+
 int main(){
  char probe[24];snprintf(probe,sizeof(probe),"%llu",18446744073709551615ULL);assert(String(probe)=="lu");
  std::cout<<"PASS embedded printf simulation reproduces unsupported %llu as lu\n";
  IrrigationCommand c{};assert(irrigation_command_from_json(command(),c));
  std::cout<<"SIGNATURE|"<<irrigation_command_signature(c,key)<<"\n";
- test_packets();test_commands();test_storage_failures();
+ test_packets();test_commands();test_storage_failures();test_latching_valve();
+ std::cout<<"PASS latching valve: boot close, pulse polarity and duration, optional EN/PWM, automatic close and replay/storage guards\n";
 }
 """
 

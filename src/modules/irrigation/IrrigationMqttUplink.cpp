@@ -11,6 +11,7 @@
 #include "IrrigationSecrets.h"
 
 #include <cstring>
+#include <utility>
 
 #if defined(ARCH_ESP32) && defined(IRRIGATION_ENABLE_MQTT_UPLINK)
 #include <esp_heap_caps.h>
@@ -277,7 +278,6 @@ IrrigationMqttUplink::IrrigationMqttUplink()
       wifi_reported_connected_(false),
       mqtt_reported_connected_(false),
       command_subscription_active_(false),
-      command_pending_(false),
       native_wifi_started_(false),
       mqtt_uses_tls_(true),
       last_wifi_status_(WL_IDLE_STATUS) {}
@@ -287,7 +287,6 @@ IrrigationMqttUplink::IrrigationMqttUplink()
       wifi_reported_connected_(false),
       mqtt_reported_connected_(false),
       command_subscription_active_(false),
-      command_pending_(false),
       native_wifi_started_(false),
       mqtt_uses_tls_(false),
       last_wifi_status_(0) {}
@@ -324,12 +323,18 @@ bool IrrigationMqttUplink::begin(const IrrigationConfig &config) {
   }
   mqtt_client_->setId(config_.mqtt_client_id);
   mqtt_client_->setUsernamePassword(config_.mqtt_username, config_.mqtt_password);
-  mqtt_client_->setCleanSession(false);
+  // The server retries pending commands until expiry. Start without the broker's old delivery queue.
+  mqtt_client_->setCleanSession(true);
+  mqtt_client_->onMessage([this](MqttClient *, int size) { receive_command_message(size); });
   mqtt_client_->setKeepAliveInterval(60 * 1000UL);
   mqtt_client_->setConnectionTimeout(15 * 1000UL);
   command_subscription_active_ = false;
-  command_pending_ = false;
-  LOG_INFO("Irrigation MQTT transport: tls=%d port=%u", mqtt_uses_tls_ ? 1 : 0, config_.mqtt_port);
+  command_head_ = 0;
+  command_count_ = 0;
+  for (auto &command : received_commands_) {
+    command = {};
+  }
+  LOG_INFO("Irrigation MQTT transport: tls=%d port=%u clean_session=1", mqtt_uses_tls_ ? 1 : 0, config_.mqtt_port);
   native_wifi_started_ = ensure_native_wifi_started();
   last_wifi_status_ = WiFi.status();
   return true;
@@ -382,13 +387,8 @@ bool IrrigationMqttUplink::ensure_native_wifi_started() {
 
 void IrrigationMqttUplink::tick(uint64_t now_ms) {
 #if defined(ARCH_ESP32) && defined(IRRIGATION_ENABLE_MQTT_UPLINK)
-  if (!ensure_wifi_connected(now_ms)) {
-    return;
-  }
-  ensure_mqtt_connected();
-  if (mqtt_client_ != nullptr && mqtt_client_->connected()) {
-    ensure_command_subscription();
-    poll_command_message();
+  if (ensure_wifi_connected(now_ms) && ensure_mqtt_connected() && ensure_command_subscription()) {
+    mqtt_client_->poll();
   }
 #else
   (void)now_ms;
@@ -449,14 +449,14 @@ bool IrrigationMqttUplink::publish_payload(
 
 bool IrrigationMqttUplink::pop_received_command(String &topic, String &payload) {
 #if defined(ARCH_ESP32) && defined(IRRIGATION_ENABLE_MQTT_UPLINK)
-  if (!command_pending_) {
+  if (command_count_ == 0) {
     return false;
   }
-  topic = command_topic_;
-  payload = command_payload_;
-  command_topic_ = "";
-  command_payload_ = "";
-  command_pending_ = false;
+  auto &command = received_commands_[command_head_];
+  topic = std::move(command.topic);
+  payload = std::move(command.payload);
+  command_head_ = (command_head_ + 1) % received_commands_.size();
+  --command_count_;
   return true;
 #else
   (void)topic;
@@ -487,49 +487,49 @@ bool IrrigationMqttUplink::ensure_command_subscription() {
 #endif
 }
 
-void IrrigationMqttUplink::poll_command_message() {
+void IrrigationMqttUplink::receive_command_message(int message_size) {
 #if defined(ARCH_ESP32) && defined(IRRIGATION_ENABLE_MQTT_UPLINK)
-  if (command_pending_ || mqtt_client_ == nullptr || !mqtt_client_->connected()) {
-    return;
-  }
-
-  const int message_size = mqtt_client_->parseMessage();
   if (message_size <= 0) {
     return;
   }
-  const String topic = mqtt_client_->messageTopic();
+
+  // SUBACK and PUBACK waits also call poll(). Reading here lets the library acknowledge each PUBLISH.
+  String topic = mqtt_client_->messageTopic();
   const int retained = mqtt_client_->messageRetain();
   const String prefix = "farm/" + config_.farm_id + "/nodes/";
   const bool valid_topic = topic.startsWith(prefix) && topic.endsWith("/commands");
-  if (!valid_topic || retained == 1 || message_size > 512) {
-    // Drain rejected commands without allocating a buffer of untrusted size.
-    while (mqtt_client_->available()) {
-      if (mqtt_client_->read() < 0) {
-        mqtt_client_->stop();
-        return;
-      }
-    }
-    LOG_WARN("Irrigation MQTT command dropped: topic=%s retained=%d bytes=%u",
-             topic.c_str(), retained, static_cast<unsigned int>(message_size));
-    return;
-  }
-  command_payload_ = "";
-  if (!command_payload_.reserve(static_cast<unsigned int>(message_size))) {
+  const bool queue_full = command_count_ == received_commands_.size();
+  const bool keep = valid_topic && retained == 0 && message_size <= 512 && !queue_full;
+  String payload;
+  if (keep && !payload.reserve(static_cast<unsigned int>(message_size))) {
     mqtt_client_->stop();
     return;
   }
-  while (mqtt_client_->available()) {
+
+  for (int remaining = message_size; remaining > 0; --remaining) {
     const int byte = mqtt_client_->read();
     if (byte < 0) {
-      command_payload_ = "";
       mqtt_client_->stop();
       return;
     }
-    command_payload_ += static_cast<char>(byte);
+    if (keep) {
+      payload += static_cast<char>(byte);
+    }
   }
-  command_topic_ = topic;
-  command_pending_ = true;
-  LOG_INFO("Irrigation MQTT command received: topic=%s bytes=%u", topic.c_str(), command_payload_.length());
+
+  if (!keep) {
+    LOG_WARN("Irrigation MQTT command dropped: topic=%s retained=%d bytes=%u queue_full=%d",
+             topic.c_str(), retained, static_cast<unsigned int>(message_size), queue_full ? 1 : 0);
+    return;
+  }
+
+  const size_t tail = (command_head_ + command_count_) % received_commands_.size();
+  LOG_INFO("Irrigation MQTT command received: topic=%s bytes=%u", topic.c_str(),
+           static_cast<unsigned int>(message_size));
+  received_commands_[tail] = {std::move(topic), std::move(payload)};
+  ++command_count_;
+#else
+  (void)message_size;
 #endif
 }
 
@@ -668,7 +668,6 @@ bool IrrigationMqttUplink::ensure_mqtt_connected() {
   const bool connected = mqtt_client_->connect(config_.mqtt_host.c_str(), config_.mqtt_port) == 1;
   if (connected) {
     command_subscription_active_ = false;
-    ensure_command_subscription();
   }
   if (!connected) {
     if (mqtt_uses_tls_) {

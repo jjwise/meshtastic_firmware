@@ -182,6 +182,22 @@ void apply_build_overrides(IrrigationConfig &cfg) {
 #ifdef IRRIGATION_VALVE_CONTROL_PIN
   cfg.valve_control_pin = static_cast<int32_t>(IRRIGATION_VALVE_CONTROL_PIN);
 #endif
+#ifdef IRRIGATION_VALVE_REVERSE_PIN
+#ifndef IRRIGATION_VALVE_PULSE_MS
+#error "Set IRRIGATION_VALVE_PULSE_MS to the validated coil pulse duration"
+#endif
+  cfg.valve_reverse_pin = IRRIGATION_VALVE_REVERSE_PIN;
+  cfg.valve_pulse_ms = IRRIGATION_VALVE_PULSE_MS;
+#ifdef IRRIGATION_VALVE_PWM_PIN
+  cfg.valve_pwm_pin = IRRIGATION_VALVE_PWM_PIN;
+#endif
+#ifdef IRRIGATION_VALVE_BOOST_EN_PIN
+  cfg.valve_boost_en_pin = IRRIGATION_VALVE_BOOST_EN_PIN;
+#endif
+#ifdef IRRIGATION_VALVE_BOOST_STARTUP_MS
+  cfg.valve_boost_startup_ms = IRRIGATION_VALVE_BOOST_STARTUP_MS;
+#endif
+#endif
 #ifdef IRRIGATION_VALVE_MAX_OPEN_SEC
   cfg.valve_max_open_sec = static_cast<uint32_t>(IRRIGATION_VALVE_MAX_OPEN_SEC);
 #endif

@@ -26,6 +26,11 @@ struct IrrigationConfig {
   int32_t valve_control_pin;
   uint32_t valve_max_open_sec;
   bool valve_active_high;
+  int32_t valve_reverse_pin = -1;
+  int32_t valve_pwm_pin = -1;
+  int32_t valve_boost_en_pin = -1;
+  uint32_t valve_pulse_ms = 0;
+  uint32_t valve_boost_startup_ms = 0;
 
   uint8_t default_hop_limit;
   uint8_t max_hop_override;

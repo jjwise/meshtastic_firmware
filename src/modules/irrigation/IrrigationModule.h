@@ -63,7 +63,8 @@ class IrrigationModule {
                                     String &payload_json, const IrrigationCommand *prospective = nullptr);
   bool enqueue_command_result(const String &command_id, bool accepted, uint64_t now_ms);
   bool enqueue_profile_status(IrrigationPublishReason publish_reason, uint64_t now_ms);
-  void set_valve_output(bool open);
+  bool init_valve_output();
+  bool set_valve_output(bool open);
   void process_gateway_commands(size_t max_messages);
   bool enqueue_event_from_sample(
       IrrigationPublishReason publish_reason,
@@ -103,6 +104,7 @@ class IrrigationModule {
   uint64_t valve_opened_ms_;
   uint32_t valve_open_duration_sec_;
   bool valve_open_;
+  bool valve_output_ready_ = false;
   bool last_command_accepted_;
   bool config_update_pending_;
   bool command_store_ready_;
