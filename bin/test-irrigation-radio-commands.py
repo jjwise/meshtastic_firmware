@@ -283,8 +283,10 @@ void test_latching_valve() {
  const ValveTrace open{{5,HIGH},{pause_ms,12},{4,HIGH},{7,HIGH},{pause_ms,40},{7,LOW},{4,LOW},{5,LOW}};
 
  IrrigationModule valve;
+ assert(!valve.valve_can_idle_sleep());
  valve_trace.clear();
  boot(valve, pulse);
+ assert(valve.valve_can_idle_sleep());
  ValveTrace start_trace{{4,LOW},{6,LOW},{7,LOW},{5,LOW}};
  start_trace.insert(start_trace.end(),close.begin(),close.end());
  assert(valve_trace == start_trace);
@@ -293,13 +295,16 @@ void test_latching_valve() {
  assert(valve.on_packet_rx(command(),10));
  assert(valve_trace == open);
  drain(valve);
+ assert(!valve.valve_can_idle_sleep());
  valve_trace.clear();
  assert(valve.on_packet_rx(command(),100));
  valve.tick(10009);
  assert(valve_trace.empty());
  valve.tick(10010);
  assert(valve_trace == close);
+ assert(!valve.valve_can_idle_sleep());
  drain(valve);
+ assert(valve.valve_can_idle_sleep());
 
  IrrigationModule rebooted;
  valve_trace.clear();
@@ -315,8 +320,50 @@ void test_latching_valve() {
  assert(!rebooted.on_packet_rx(command("new-open",epoch+1),22));
  assert(valve_trace.empty());
  flash::drop_commit = false;
- assert(rebooted.on_packet_rx(command("signed-close",epoch+2,false,0),23));
+ const String close_after_flash_fault = command("signed-close",epoch+2,false,0);
+ assert(rebooted.on_packet_rx(close_after_flash_fault,23));
  assert(valve_trace == close);
+ valve_trace.clear();
+ assert(rebooted.on_packet_rx(close_after_flash_fault,10023));
+ assert(valve_trace.empty());
+
+ flash::reset();
+ IrrigationModule clockless;
+ enforce_checkpoint = false;
+ assert(clockless.begin(pulse));
+ enforce_checkpoint = true;
+ valve_trace.clear();
+ const String first_close = command("clockless-close",epoch,false,0);
+ assert(clockless.on_packet_rx(first_close,100));
+ assert(valve_trace == close && flash::durable.empty());
+ String ack_json;
+ uint8_t hops;
+ assert(clockless.pop_next_mesh_tx(ack_json,hops));
+ IrrigationTelemetryEvent ack{};
+ assert(irrigation_event_from_json(ack_json,ack));
+ assert(ack.publish_reason == IrrigationPublishReason::COMMAND_ACK && ack.command_id == "clockless-close");
+ assert(ack.ts_utc_ms == 0 && ack.time_quality == IrrigationTimeQuality::UNKNOWN);
+
+ valve_trace.clear();
+ assert(clockless.on_packet_rx(command("other-close",epoch+1,false,0),200));
+ assert(valve_trace == close);
+ drain(clockless);
+ valve_trace.clear();
+ assert(clockless.on_packet_rx(first_close,10100));
+ assert(valve_trace.empty() && flash::durable.empty());
+ assert(clockless.pop_next_mesh_tx(ack_json,hops));
+ assert(irrigation_event_from_json(ack_json,ack));
+ assert(ack.publish_reason == IrrigationPublishReason::COMMAND_ACK && ack.command_id == "clockless-close");
+ assert(!clockless.on_packet_rx(command("open-without-time",epoch+2),10200));
+ assert(valve_trace.empty() && flash::durable.empty());
+ drain(clockless);
+ clockless.on_sensor_sample(sample(epoch+2),10201);
+ assert(clockless.on_packet_rx(command("open-with-time",epoch+2),10202));
+ assert(valve_trace == open);
+ valve_trace.clear();
+ assert(clockless.on_packet_rx(first_close,10300));
+ assert(valve_trace.empty());
+ std::cout<<"PASS clockless closures: retry ACK without a second pulse, including interleaved closes and RTC recovery\n";
 
  flash::reset();
  valve_trace.clear();
@@ -324,6 +371,7 @@ void test_latching_valve() {
  invalid.valve_boost_en_pin = pulse.valve_control_pin;
  IrrigationModule bad_pin;
  assert(bad_pin.begin(invalid));
+ assert(!bad_pin.valve_can_idle_sleep());
  bad_pin.on_sensor_sample(sample(),1);
  assert(!bad_pin.on_packet_rx(command(),10));
  assert(!bad_pin.on_packet_rx(command("close",epoch,false,0),11));

@@ -4,6 +4,7 @@
 
 #include "DebugConfiguration.h"
 
+#include <algorithm>
 #include <cmath>
 #include <utility>
 
@@ -134,6 +135,8 @@ bool IrrigationModule::begin(const IrrigationConfig &config) {
   last_command_issued_at_utc_ms_ = 0;
   last_command_id_ = "";
   last_command_accepted_ = false;
+  recent_close_command_ids_.fill(String());
+  next_close_command_index_ = 0;
   config_update_pending_ = false;
   motion_cycle_start_ms_ = 0;
   settle_confirm_due_ms_ = 0;
@@ -264,6 +267,11 @@ bool IrrigationModule::pop_next_mesh_tx(String &payload_json, uint8_t &hop_limit
   return true;
 }
 
+bool IrrigationModule::valve_can_idle_sleep() const {
+  return started_ && config_.node_profile == IrrigationNodeProfile::VALVE_ACTUATOR &&
+         valve_output_ready_ && !valve_open_ && !has_pending_mesh_tx();
+}
+
 bool IrrigationModule::has_pending_mesh_tx() const {
   return !pending_mesh_tx_.empty();
 }
@@ -379,13 +387,23 @@ bool IrrigationModule::handle_command(const IrrigationCommand &command, uint64_t
     return false;
   }
 
+  const bool valve_command = command.action == IrrigationCommandAction::SET_VALVE &&
+                             config_.node_profile == IrrigationNodeProfile::VALVE_ACTUATOR;
+  const bool close_command = valve_command && !command.valve_open;
+  if (close_command && std::find(recent_close_command_ids_.begin(), recent_close_command_ids_.end(),
+                                 command.command_id) != recent_close_command_ids_.end()) {
+    enqueue_command_result(command.command_id, true, now_ms);
+    return true;
+  }
+
   if (command.command_id == last_command_id_) {
     enqueue_command_result(command.command_id, last_command_accepted_, now_ms);
     return last_command_accepted_;
   }
 
   const uint64_t device_utc_ms = has_sample_ ? last_sample_.ts_utc_ms : 0;
-  const bool valid_time = device_utc_ms >= k_min_valid_epoch_ms &&
+  const bool clock_ready = device_utc_ms >= k_min_valid_epoch_ms;
+  const bool valid_time = clock_ready &&
                           command.issued_at_utc_ms >= k_min_valid_epoch_ms &&
                           command.expires_at_utc_ms >= command.issued_at_utc_ms &&
                           device_utc_ms <= command.expires_at_utc_ms &&
@@ -396,8 +414,7 @@ bool IrrigationModule::handle_command(const IrrigationCommand &command, uint64_t
         config_.node_profile == IrrigationNodeProfile::BASIC_TRACKER &&
         command.position_interval_sec >= k_min_position_interval_sec &&
         command.position_interval_sec <= k_max_position_interval_sec) ||
-       (command.action == IrrigationCommandAction::SET_VALVE &&
-        config_.node_profile == IrrigationNodeProfile::VALVE_ACTUATOR && valve_output_ready_ &&
+       (valve_command && valve_output_ready_ &&
         (!command.valve_open || (command.duration_sec > 0 &&
                                 command.duration_sec <= config_.valve_max_open_sec))));
   if (checkpoint_required) {
@@ -418,9 +435,8 @@ bool IrrigationModule::handle_command(const IrrigationCommand &command, uint64_t
     config_update_pending_ = true;
     last_profile_publish_ms_ = 0;
     accepted = true;
-  } else if (command.action == IrrigationCommandAction::SET_VALVE &&
-             config_.node_profile == IrrigationNodeProfile::VALVE_ACTUATOR) {
-    if (!command.valve_open) {
+  } else if (valve_command) {
+    if (close_command) {
       accepted = set_valve_output(false) || config_.valve_reverse_pin < 0;
       valve_open_duration_sec_ = 0;
     } else {
@@ -433,6 +449,12 @@ bool IrrigationModule::handle_command(const IrrigationCommand &command, uint64_t
     }
   }
 
+  // A successful closure can acknowledge retries even when the clock or flash is unavailable.
+  if (accepted && close_command) {
+    recent_close_command_ids_[next_close_command_index_] = command.command_id;
+    next_close_command_index_ = (next_close_command_index_ + 1) % recent_close_command_ids_.size();
+  }
+
   if (accepted && checkpoint_saved) {
     last_command_id_ = command.command_id;
     if (command.issued_at_utc_ms > last_command_issued_at_utc_ms_) {
@@ -441,9 +463,9 @@ bool IrrigationModule::handle_command(const IrrigationCommand &command, uint64_t
     last_command_accepted_ = true;
   }
   if (!accepted) {
-    LOG_WARN("Irrigation command rejection checks: command_id=%s time_valid=%d order_valid=%d checkpoint_saved=%d "
-             "pin=%d duration_sec=%u max_open_sec=%u",
-             command.command_id.c_str(), valid_time ? 1 : 0, command_order_valid ? 1 : 0,
+    LOG_WARN("Irrigation command rejection checks: command_id=%s clock_ready=%d time_valid=%d order_valid=%d "
+             "checkpoint_saved=%d pin=%d duration_sec=%u max_open_sec=%u",
+             command.command_id.c_str(), clock_ready ? 1 : 0, valid_time ? 1 : 0, command_order_valid ? 1 : 0,
              checkpoint_saved ? 1 : 0, static_cast<int>(config_.valve_control_pin),
              static_cast<unsigned int>(command.duration_sec), static_cast<unsigned int>(config_.valve_max_open_sec));
   }
@@ -532,10 +554,10 @@ bool IrrigationModule::init_valve_output() {
     }
   }
 
-  constexpr uint32_t max_bench_pulse_ms = 250;
+  constexpr uint32_t max_valve_pulse_ms = 500;
   constexpr uint32_t max_boost_startup_ms = 500;
   if (!config_.valve_active_high || config_.valve_pulse_ms == 0 ||
-      config_.valve_pulse_ms > max_bench_pulse_ms ||
+      config_.valve_pulse_ms > max_valve_pulse_ms ||
       config_.valve_boost_startup_ms > max_boost_startup_ms ||
       (config_.valve_boost_en_pin < 0 && config_.valve_boost_startup_ms != 0)) {
     LOG_ERROR("Irrigation valve disabled: invalid latching valve timing or polarity");
@@ -859,8 +881,8 @@ IrrigationTelemetryEvent IrrigationModule::build_event(
   event.battery_mv = sample.battery_mv;
   event.fix = force_fix && sample.gps_fix;
   event.stale = stale;
-  event.time_quality =
-      sample.time_quality != IrrigationTimeQuality::UNKNOWN ? sample.time_quality : time_quality;
+  event.time_quality = event_time_ms == 0 ? IrrigationTimeQuality::UNKNOWN :
+      (sample.time_quality != IrrigationTimeQuality::UNKNOWN ? sample.time_quality : time_quality);
   event.hop_count = compute_hop_limit(sample);
   event.command_id = "";
   event.has_valve_state = config_.node_profile == IrrigationNodeProfile::VALVE_ACTUATOR;

@@ -16,6 +16,16 @@
 #include "modules/irrigation/IrrigationWiFiBootstrap.h"
 #include "gps/RTC.h"
 
+#if defined(HELTEC_TRACKER_V1_1) && defined(IRRIGATION_PROFILE_VALVE_ACTUATOR)
+#include "PowerFSM.h"
+#include "RadioLibInterface.h"
+#include "main.h"
+#include "sleep.h"
+#include <driver/gpio.h>
+#include <driver/rtc_io.h>
+#include <esp_sleep.h>
+#endif
+
 #include <algorithm>
 #if defined(ARCH_ESP32)
 #include <esp_timer.h>
@@ -262,6 +272,64 @@ IrrigationOverlayModule::IrrigationOverlayModule()
 #endif
 }
 
+#if defined(HELTEC_TRACKER_V1_1) && defined(IRRIGATION_PROFILE_VALVE_ACTUATOR)
+bool IrrigationOverlayModule::tryValveIdleSleep(long idleMs) {
+  constexpr long minIdleMs = 20;
+  constexpr gpio_num_t irq = static_cast<gpio_num_t>(LORA_DIO1);
+  auto *radio = RadioLibInterface::instance;
+  if (idleMs < minIdleMs || !irrigation_.valve_can_idle_sleep() || !powerStatus ||
+      !powerStatus->getHasBattery() || !powerStatus->knowsUSB() || powerStatus->getHasUSB() ||
+      powerFSM.getState() == &stateSERIAL || digitalRead(VEXT_ENABLE) == VEXT_ON_VALUE ||
+      !radio || radio->isSending() || !doPreflightSleep()) {
+    return false;
+  }
+#if ARDUINO_USB_CDC_ON_BOOT && !ARDUINO_USB_MODE
+  if (Serial) {
+    return false;  // An open USB console also vetoes sleep while the battery reading is settling.
+  }
+#endif
+  if (digitalRead(irq) == HIGH && !runASAP) {
+    radio->pollMissedIrqs();
+    return runASAP;
+  }
+  if (runASAP) {
+    return true;
+  }
+
+  // EXT0 observes DIO1 as a level while asleep. RadioLib uses the digital rising edge while awake.
+  if (esp_sleep_enable_ext0_wakeup(irq, 1) != ESP_OK) {
+    return false;
+  }
+  const long sleepMs = std::min<long>(idleMs, k_run_interval_ms);
+  if (esp_sleep_enable_timer_wakeup(sleepMs * 1000ULL) != ESP_OK) {
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
+    return false;
+  }
+
+  const esp_err_t result = runASAP ? ESP_ERR_SLEEP_REJECT : esp_light_sleep_start();
+  const bool wokeOnRadio = result == ESP_OK && esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
+  rtc_gpio_deinit(irq);
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+  if (digitalRead(irq) == HIGH && !runASAP) {
+    // An RX edge during pad switching can be missed by the digital ISR. RX_DONE stays latched.
+    radio->pollMissedIrqs();
+  }
+
+  static bool loggedSleep = false;
+  static bool loggedRadioWake = false;
+  if (result == ESP_OK && !loggedSleep) {
+    loggedSleep = true;
+    LOG_INFO("Valve ESP light sleep active");
+  }
+  if (wokeOnRadio && !loggedRadioWake) {
+    loggedRadioWake = true;
+    LOG_INFO("Valve ESP woke on LoRa DIO1 (GPIO%d)", LORA_DIO1);
+  }
+  return result == ESP_OK || result == ESP_ERR_SLEEP_REJECT || runASAP;
+}
+#endif
+
 int32_t IrrigationOverlayModule::runOnce() {
 #if defined(IRRIGATION_IMU_TEST) && defined(ARCH_ESP32)
   runImuTest();
@@ -481,6 +549,16 @@ void IrrigationOverlayModule::ensureInitialized() {
 
   const IrrigationConfig config = makeRuntimeConfig();
   irrigation_.begin(config);
+#if defined(HELTEC_TRACKER_V1_1) && defined(IRRIGATION_PROFILE_VALVE_ACTUATOR)
+  // Keep the bridge and boost idle, the GNSS rail off, and the radio CS/reset lines at their operating levels.
+  const int32_t drivenPins[] = {config.valve_control_pin, config.valve_reverse_pin, config.valve_pwm_pin,
+                                config.valve_boost_en_pin, VEXT_ENABLE, LORA_CS, LORA_RESET};
+  for (const auto pin : drivenPins) {
+    if (pin >= 0) {
+      gpio_sleep_sel_dis(static_cast<gpio_num_t>(pin));
+    }
+  }
+#endif
   initialized_ = true;
 }
 

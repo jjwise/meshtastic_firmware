@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 
+#include <array>
 #include <vector>
 
 #include "IrrigationConfig.h"
@@ -33,6 +34,7 @@ class IrrigationModule {
 
   bool pop_next_mesh_tx(String &payload_json, uint8_t &hop_limit);
   bool has_pending_mesh_tx() const;
+  bool valve_can_idle_sleep() const;
   bool pop_config_update(IrrigationConfig &config);
 
  private:
@@ -125,4 +127,6 @@ class IrrigationModule {
   uint64_t last_gateway_flush_ms_;
   uint64_t last_command_issued_at_utc_ms_;
   String last_command_id_;
+  std::array<String, 8> recent_close_command_ids_;
+  size_t next_close_command_index_ = 0;
 };

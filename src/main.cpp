@@ -35,6 +35,9 @@
 #include "mesh/generated/meshtastic/config.pb.h"
 #include "meshUtils.h"
 #include "modules/Modules.h"
+#if defined(HELTEC_TRACKER_V1_1) && defined(IRRIGATION_PROFILE_VALVE_ACTUATOR)
+#include "modules/IrrigationOverlayModule.h"
+#endif
 #if defined(ARCH_ESP32) && defined(IRRIGATION_ENABLE_MQTT_UPLINK)
 #include "modules/irrigation/IrrigationWiFiBootstrap.h"
 #endif
@@ -1272,6 +1275,11 @@ void loop()
     if (!runASAP && loopCanSleep()) {
 #ifdef DEBUG_LOOP_TIMING
         LOG_DEBUG("main loop delay: %d", delayMsec);
+#endif
+#if defined(HELTEC_TRACKER_V1_1) && defined(IRRIGATION_PROFILE_VALVE_ACTUATOR)
+        if (irrigationOverlayModule && irrigationOverlayModule->tryValveIdleSleep(delayMsec)) {
+            return;
+        }
 #endif
         mainDelay.delay(delayMsec);
     }

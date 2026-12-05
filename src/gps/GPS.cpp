@@ -1133,8 +1133,51 @@ int32_t GPS::runOnce()
         setConnected();
     }
 
-    // If we're due for an update, wake the GPS
-    if (!config.position.fixed_position && powerState != GPS_ACTIVE && scheduling.isUpdateDue())
+#if defined(HELTEC_TRACKER_V1_1) && defined(IRRIGATION_PROFILE_VALVE_ACTUATOR)
+    // The thread's next run is the wake timer. The ESP32 and LoRa can service commands throughout.
+    if (powerState != GPS_ACTIVE) {
+        up();
+        hasValidLocation = false;
+        return GPS_THREAD_INTERVAL;
+    }
+
+    constexpr uint32_t resyncIntervalMs = 6UL * 60 * 60 * 1000;
+    constexpr uint32_t retryIntervalMs = 15UL * 60 * 1000;
+    constexpr uint32_t resyncTimeoutMs = 5UL * 60 * 1000;
+    constexpr uint32_t positionSearchMs = 60UL * 1000;
+    const uint32_t awakeMs = scheduling.elapsedSearchMs();
+    const uint32_t timeAge = reader.time.age();
+    const uint32_t dateAge = reader.date.age();
+    // TinyGPS retains its last decoded values while the receiver is powered down.
+    if (!gotTime && timeAge < GPS_SOL_EXPIRY_MS && dateAge < GPS_SOL_EXPIRY_MS &&
+        timeAge <= awakeMs && dateAge <= awakeMs)
+        gotTime = lookForTime();
+
+    if (lookForLocation()) {
+        if (!hasValidLocation)
+            shouldPublish = true;
+        hasValidLocation = true;
+    }
+    publishUpdate();
+
+    const bool synced = gotTime && (config.position.fixed_position || hasValidLocation || awakeMs >= positionSearchMs);
+    const bool retryLater = !gotTime && awakeMs >= resyncTimeoutMs && getValidTime(RTCQualityDevice) != 0;
+    if (synced || retryLater) {
+        const uint32_t sleepMs = synced ? resyncIntervalMs : retryIntervalMs;
+        LOG_INFO("Valve GNSS %s, powering down for %u seconds", synced ? "synchronized" : "sync pending", sleepMs / 1000);
+        setPowerState(GPS_HARDSLEEP, sleepMs);
+        return sleepMs;
+    }
+    return GPS_THREAD_INTERVAL;
+#else
+    // A valve with a fixed position still needs GNSS time at cold boot.
+#ifdef IRRIGATION_PROFILE_VALVE_ACTUATOR
+    const bool needsGpsTime = getValidTime(RTCQualityDevice) == 0;
+#else
+    constexpr bool needsGpsTime = false;
+#endif
+    // If we're due for an update, wake the GPS.
+    if ((!config.position.fixed_position || needsGpsTime) && powerState != GPS_ACTIVE && scheduling.isUpdateDue())
         up();
 
     // quality of the previous fix. We set it to 0 when we go down, so it's a way
@@ -1212,12 +1255,13 @@ int32_t GPS::runOnce()
     }
     // ===================== end GPS_ACTIVE state ========================
 
-    if (config.position.fixed_position == true && hasValidLocation)
-        return disable(); // This should trigger when we have a fixed position, and get that first position
+    if (config.position.fixed_position && hasValidLocation && !needsGpsTime)
+        return disable();
 
     // 9600bps is approx 1 byte per msec, so considering our buffer size we never need to wake more often than 200ms
     // if not awake we can run super infrequently (once every 5 secs?) to see if we need to wake.
     return (powerState == GPS_ACTIVE) ? GPS_THREAD_INTERVAL : 5000;
+#endif
 }
 
 // clear the GPS rx/tx buffer as quickly as possible

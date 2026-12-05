@@ -11,6 +11,9 @@
 class IrrigationOverlayModule : public SinglePortModule, private concurrency::OSThread {
  public:
   IrrigationOverlayModule();
+#if defined(HELTEC_TRACKER_V1_1) && defined(IRRIGATION_PROFILE_VALVE_ACTUATOR)
+  bool tryValveIdleSleep(long idleMs);
+#endif
   virtual int32_t runOnce() override;
 
  protected:
